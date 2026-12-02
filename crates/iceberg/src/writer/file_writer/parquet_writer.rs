@@ -371,7 +371,10 @@ impl MinMaxColAggregator {
             ));
         };
 
-        if value.min_is_exact() {
+        // An inexact min or max, which Parquet writes when it truncates a value, is still a
+        // lower or an upper bound: leaving it out would narrow the file's bounds to the other
+        // row groups.
+        if value.min_bytes_opt().is_some() {
             let Some(min_datum) = get_parquet_stat_min_as_datum(&ty, value)? else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -382,7 +385,7 @@ impl MinMaxColAggregator {
             self.update_state_min(field_id, min_datum);
         }
 
-        if value.max_is_exact() {
+        if value.max_bytes_opt().is_some() {
             let Some(max_datum) = get_parquet_stat_max_as_datum(&ty, value)? else {
                 return Err(Error::new(
                     ErrorKind::Unexpected,
@@ -760,6 +763,7 @@ mod tests {
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::basic::{BrotliLevel, Compression, GzipLevel, ZstdLevel};
+    use parquet::data_type::ByteArray;
     use parquet::file::statistics::ValueStatistics;
     use parquet::schema::types::ColumnPath;
     use tempfile::TempDir;
@@ -2530,6 +2534,47 @@ mod tests {
 
         assert_eq!(lower_bounds, HashMap::from([(0, Datum::int(i32::MIN))]));
         assert_eq!(upper_bounds, HashMap::from([(0, Datum::int(i32::MAX))]));
+    }
+
+    #[test]
+    fn test_min_max_aggregator_keeps_inexact_bounds() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(1)
+                .with_fields(vec![
+                    NestedField::required(0, "col", Type::Primitive(PrimitiveType::String))
+                        .with_id(0)
+                        .into(),
+                ])
+                .build()
+                .expect("Failed to create schema"),
+        );
+        let mut min_max_agg = MinMaxColAggregator::new(schema);
+        let create_statistics = |min: &str, max: &str, exact: bool| {
+            Statistics::ByteArray(
+                ValueStatistics::new(
+                    Some(ByteArray::from(min)),
+                    Some(ByteArray::from(max)),
+                    None,
+                    None,
+                    false,
+                )
+                .with_min_is_exact(exact)
+                .with_max_is_exact(exact),
+            )
+        };
+        min_max_agg
+            .update(0, &create_statistics("b", "c", true))
+            .unwrap();
+        // A row group whose statistics Parquet truncated: still a lower and an upper bound.
+        min_max_agg
+            .update(0, &create_statistics("a", "d", false))
+            .unwrap();
+
+        let (lower_bounds, upper_bounds) = min_max_agg.produce();
+
+        assert_eq!(lower_bounds, HashMap::from([(0, Datum::string("a"))]));
+        assert_eq!(upper_bounds, HashMap::from([(0, Datum::string("d"))]));
     }
 
     fn cdc_test_schema() -> SchemaRef {
